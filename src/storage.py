@@ -71,6 +71,7 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
     conn = _connect(db_path)
     try:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS monitoring_runs (
