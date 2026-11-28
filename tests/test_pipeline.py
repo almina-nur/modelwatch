@@ -697,7 +697,8 @@ def test_monitor_history_requires_key_when_configured(monkeypatch, tmp_path):
     assert client.get("/monitor/history").status_code == 401
     invalid = client.get("/monitor/history", headers={"X-API-Key": "invalid"})
     assert invalid.status_code == 401
-    assert client.get("/monitor/history", headers={"X-API-Key": "test-key"}).status_code == 200
+    authorized = client.get("/monitor/history", headers={"X-API-Key": "test-key"})
+    assert authorized.status_code == 200
     monkeypatch.delenv("MODELWATCH_API_KEY")
     monkeypatch.setenv("MODELWATCH_ENV", "production")
     assert client.get("/monitor/history").status_code == 503
