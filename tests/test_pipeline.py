@@ -301,7 +301,9 @@ def test_fastapi_endpoints_auth_and_negative_cases(isolated_env, monkeypatch):
     assert "run_id" in body
     assert body["alerts"]["status"] in ("OK", "WARNING", "CRITICAL")
 
-    hist_resp = client.get("/monitor/history?limit=3")
+    hist_resp = client.get(
+        "/monitor/history?limit=3", headers={"X-API-Key": "secret-key"}
+    )
     assert hist_resp.status_code == 200
     assert hist_resp.json()["count"] >= 1
 
