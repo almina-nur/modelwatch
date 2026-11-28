@@ -684,3 +684,20 @@ def test_emit_alert_notifications_non_2xx_response(monkeypatch):
     assert res["webhook_sent"] is False
     assert res["status_code"] == 502
     assert res["webhook_error"] == "HTTP 502"
+
+
+def test_monitor_history_requires_key_when_configured(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+
+    monkeypatch.setenv("MODELWATCH_HISTORY_DB", str(tmp_path / "history.db"))
+    monkeypatch.setenv("MODELWATCH_API_KEY", "test-key")
+    client = TestClient(app)
+    assert client.get("/monitor/history").status_code == 401
+    invalid = client.get("/monitor/history", headers={"X-API-Key": "invalid"})
+    assert invalid.status_code == 401
+    assert client.get("/monitor/history", headers={"X-API-Key": "test-key"}).status_code == 200
+    monkeypatch.delenv("MODELWATCH_API_KEY")
+    monkeypatch.setenv("MODELWATCH_ENV", "production")
+    assert client.get("/monitor/history").status_code == 503

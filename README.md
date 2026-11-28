@@ -35,7 +35,7 @@ flowchart LR
 | `MODELWATCH_MODEL_ALIAS` | `staging` | Kullanılacak model alias'ı |
 | `MODELWATCH_HISTORY_DB` | `data/modelwatch_history.db` | SQLite geçmiş veritabanı yolu |
 | `MODELWATCH_WEBHOOK_URL` | *(opsiyonel)* | Alarm webhook hedef URL'si |
-| `MODELWATCH_API_KEY` | *(opsiyonel)* | Tanımlıysa `/monitor/run` için `X-API-Key` kontrolü |
+| `MODELWATCH_API_KEY` | *(opsiyonel)* | Tanımlıysa `/monitor/run` ve `/monitor/history` için `X-API-Key` kontrolü |
 
 ## API Uç Noktaları
 
