@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,10 @@ logger = logging.getLogger("modelwatch.storage")
 
 DEFAULT_DB_PATH = "data/modelwatch_history.db"
 _SCHEMA_VERSION = 1
+_SQLITE_LOCK_CODES = (
+    getattr(sqlite3, "SQLITE_BUSY", 5),
+    getattr(sqlite3, "SQLITE_LOCKED", 6),
+)
 
 _EXTRA_COLUMNS: dict[str, str] = {
     "model_name": "TEXT",
@@ -66,10 +71,27 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             )
 
 
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    attempts = 6
+    for attempt in range(attempts):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            return
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+            locked = code in _SQLITE_LOCK_CODES or (
+                not code
+                and str(error) in {"database is locked", "database table is locked"}
+            )
+            if not locked or attempt == attempts - 1:
+                raise
+            time.sleep(0.025 * (2**attempt))
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
         return
-    conn.execute("PRAGMA journal_mode = WAL")
+    _enable_wal(conn)
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
