@@ -7,12 +7,19 @@ import json
 import logging
 import math
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger("modelwatch.storage")
 
 DEFAULT_DB_PATH = "data/modelwatch_history.db"
+_SCHEMA_VERSION = 1
+_SQLITE_LOCK_CODES = (
+    getattr(sqlite3, "SQLITE_BUSY", 5),
+    getattr(sqlite3, "SQLITE_LOCKED", 6),
+)
 
 _EXTRA_COLUMNS: dict[str, str] = {
     "model_name": "TEXT",
@@ -64,42 +71,75 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
             )
 
 
-def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
-    """İzleme geçmişi tablosunu oluşturur ve eksik kolonları günceller."""
-    path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    attempts = 6
+    for attempt in range(attempts):
+        try:
+            conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            return
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+            locked = code in _SQLITE_LOCK_CODES or (
+                not code
+                and str(error) in {"database is locked", "database table is locked"}
+            )
+            if not locked or attempt == attempts - 1:
+                raise
+            time.sleep(0.025 * (2**attempt))
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+        return
+    _enable_wal(conn)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+            return
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS monitoring_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at_utc TEXT NOT NULL,
+                report_tag TEXT,
+                n_samples INTEGER,
+                dataset_drift INTEGER,
+                drift_share REAL,
+                drifted_columns_json TEXT,
+                accuracy REAL,
+                f1 REAL,
+                precision_score REAL,
+                recall_score REAL,
+                positive_rate REAL,
+                alert_status TEXT NOT NULL,
+                alert_count INTEGER NOT NULL,
+                alerts_json TEXT,
+                model_name TEXT,
+                model_alias TEXT,
+                model_version TEXT,
+                baseline_metrics_json TEXT
+            )
+            """
+        )
+        _ensure_columns(conn)
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+
+@contextmanager
+def _history_connection(db_path: str):
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = _connect(db_path)
     try:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS monitoring_runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at_utc TEXT NOT NULL,
-                    report_tag TEXT,
-                    n_samples INTEGER,
-                    dataset_drift INTEGER,
-                    drift_share REAL,
-                    drifted_columns_json TEXT,
-                    accuracy REAL,
-                    f1 REAL,
-                    precision_score REAL,
-                    recall_score REAL,
-                    positive_rate REAL,
-                    alert_status TEXT NOT NULL,
-                    alert_count INTEGER NOT NULL,
-                    alerts_json TEXT,
-                    model_name TEXT,
-                    model_alias TEXT,
-                    model_version TEXT,
-                    baseline_metrics_json TEXT
-                )
-                """
-            )
-            _ensure_columns(conn)
+        _ensure_schema(conn)
+        yield conn
     finally:
         conn.close()
+
+
+def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
+    """İzleme geçmişi veritabanını kullanıma hazırlar."""
+    with _history_connection(db_path):
+        pass
 
 
 def save_monitoring_run(
@@ -113,8 +153,6 @@ def save_monitoring_run(
     baseline_metrics: dict | None = None,
 ) -> int:
     """Tek bir izleme koşusunun özetini veritabanına yazar ve kayıt ID'sini döner."""
-    init_db(db_path)
-
     mon = monitoring_result or {}
     drift = drift_result or {}
     alert = alert_result or {}
@@ -170,23 +208,19 @@ def save_monitoring_run(
         _safe_json_dumps(resolved_baseline) if resolved_baseline is not None else None,
     )
 
-    conn = _connect(db_path)
-    try:
-        with conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO monitoring_runs (
-                    created_at_utc, report_tag, n_samples, dataset_drift, drift_share,
-                    drifted_columns_json, accuracy, f1, precision_score, recall_score,
-                    positive_rate, alert_status, alert_count, alerts_json,
-                    model_name, model_alias, model_version, baseline_metrics_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                row,
-            )
-            return int(cursor.lastrowid)
-    finally:
-        conn.close()
+    with _history_connection(db_path) as conn, conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO monitoring_runs (
+                created_at_utc, report_tag, n_samples, dataset_drift, drift_share,
+                drifted_columns_json, accuracy, f1, precision_score, recall_score,
+                positive_rate, alert_status, alert_count, alerts_json,
+                model_name, model_alias, model_version, baseline_metrics_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            row,
+        )
+        return int(cursor.lastrowid)
 
 
 def get_monitoring_history(
@@ -194,11 +228,9 @@ def get_monitoring_history(
     db_path: str = DEFAULT_DB_PATH,
 ) -> list[dict]:
     """Son N izleme koşusunu en yeniden eskiye doğru listeler."""
-    init_db(db_path)
     safe_limit = max(1, min(int(limit), 200))
 
-    conn = _connect(db_path)
-    try:
+    with _history_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """
@@ -208,8 +240,6 @@ def get_monitoring_history(
             """,
             (safe_limit,),
         ).fetchall()
-    finally:
-        conn.close()
 
     results = []
     for r in rows:
