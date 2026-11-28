@@ -7,7 +7,9 @@ import json
 import logging
 import math
 import os
+from hmac import compare_digest
 from pathlib import Path
+from threading import Lock
 
 import mlflow
 import pandas as pd
@@ -75,8 +77,8 @@ def _verify_monitor_api_key(x_api_key: str | None) -> None:
             )
         return
 
-    if not x_api_key or x_api_key != expected:
-        logger.warning("Yetkisiz /monitor/run erişim denemesi reddedildi.")
+    if not x_api_key or not compare_digest(x_api_key.encode(), expected.encode()):
+        logger.warning("Yetkisiz izleme isteği reddedildi.")
         raise HTTPException(
             status_code=401,
             detail="Geçersiz veya eksik X-API-Key başlığı.",
@@ -122,6 +124,8 @@ async def validation_exception_handler(request, exc: RequestValidationError):
     )
 
 
+_model_cache_lock = Lock()
+_baseline_cache_lock = Lock()
 _model_cache: dict[tuple[str, str, str], object] = {}
 _baseline_cache: dict[tuple[str, str, str], tuple[pd.DataFrame, dict, str | None]] = {}
 
@@ -148,18 +152,19 @@ def _get_model():
     version_tag, _ = _resolve_model_version_info()
     cache_key = (uri, name, version_tag)
 
-    if cache_key not in _model_cache:
-        try:
-            loaded = mlflow.pyfunc.load_model(f"models:/{name}@{alias}")
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Model '{name}@{alias}' yüklenemedi: {exc}",
-            ) from exc
-        _model_cache.clear()
-        _model_cache[cache_key] = loaded
+    with _model_cache_lock:
+        if cache_key not in _model_cache:
+            try:
+                loaded = mlflow.pyfunc.load_model(f"models:/{name}@{alias}")
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Model '{name}@{alias}' yüklenemedi: {exc}",
+                ) from exc
+            _model_cache.clear()
+            _model_cache[cache_key] = loaded
 
-    return _model_cache[cache_key]
+        return _model_cache[cache_key]
 
 
 def _load_reference_and_baseline() -> tuple[pd.DataFrame, dict, str | None]:
@@ -181,52 +186,56 @@ def _load_reference_and_baseline() -> tuple[pd.DataFrame, dict, str | None]:
         pass
 
     cache_key = (uri, name, version_tag)
-    if cache_key in _baseline_cache:
-        return _baseline_cache[cache_key]
+    with _baseline_cache_lock:
+        if cache_key in _baseline_cache:
+            return _baseline_cache[cache_key]
 
-    ref_df: pd.DataFrame | None = None
-    baseline_metrics: dict = {}
+        ref_df: pd.DataFrame | None = None
+        baseline_metrics: dict = {}
 
-    if run_id:
-        try:
-            client = MlflowClient(tracking_uri=uri)
-            run_data = client.get_run(run_id).data
-            for k in ("val_f1", "val_accuracy", "baseline_positive_rate"):
-                if k in run_data.metrics:
-                    val = float(run_data.metrics[k])
-                    if math.isfinite(val):
-                        baseline_metrics[k] = val
+        if run_id:
+            try:
+                client = MlflowClient(tracking_uri=uri)
+                run_data = client.get_run(run_id).data
+                for k in ("val_f1", "val_accuracy", "baseline_positive_rate"):
+                    if k in run_data.metrics:
+                        val = float(run_data.metrics[k])
+                        if math.isfinite(val):
+                            baseline_metrics[k] = val
 
-            local_art_dir = client.download_artifacts(run_id, "reference")
-            art_path = Path(local_art_dir)
-            csv_file = art_path / "reference_data.csv"
-            if csv_file.exists():
-                ref_df = pd.read_csv(csv_file)
-            metrics_file = art_path / "baseline_metrics.json"
-            if metrics_file.exists():
-                loaded_m = json.loads(metrics_file.read_text(encoding="utf-8"))
-                if isinstance(loaded_m, dict):
-                    for mk, mv_val in loaded_m.items():
-                        if (
-                            isinstance(mv_val, (int, float))
-                            and not isinstance(mv_val, bool)
-                            and math.isfinite(float(mv_val))
-                        ):
-                            baseline_metrics[mk] = float(mv_val)
-        except (MlflowException, OSError, RuntimeError, ValueError):
-            pass
+                local_art_dir = client.download_artifacts(run_id, "reference")
+                art_path = Path(local_art_dir)
+                csv_file = art_path / "reference_data.csv"
+                if csv_file.exists():
+                    ref_df = pd.read_csv(csv_file)
+                metrics_file = art_path / "baseline_metrics.json"
+                if metrics_file.exists():
+                    loaded_m = json.loads(metrics_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded_m, dict):
+                        for mk, mv_val in loaded_m.items():
+                            if (
+                                isinstance(mv_val, (int, float))
+                                and not isinstance(mv_val, bool)
+                                and math.isfinite(float(mv_val))
+                            ):
+                                baseline_metrics[mk] = float(mv_val)
+            except (MlflowException, OSError, RuntimeError, ValueError):
+                pass
 
-    if ref_df is None or ref_df.empty:
-        ref_df = generate_training_data(n_samples=5000, random_state=42)
+        if ref_df is None or ref_df.empty:
+            ref_df = generate_training_data(n_samples=5000, random_state=42)
 
-    if "baseline_positive_rate" not in baseline_metrics and "memnun" in ref_df.columns:
-        baseline_metrics["baseline_positive_rate"] = round(
-            float(ref_df["memnun"].mean()), 4
-        )
+        if (
+            "baseline_positive_rate" not in baseline_metrics
+            and "memnun" in ref_df.columns
+        ):
+            baseline_metrics["baseline_positive_rate"] = round(
+                float(ref_df["memnun"].mean()), 4
+            )
 
-    _baseline_cache.clear()
-    _baseline_cache[cache_key] = (ref_df, baseline_metrics, model_version)
-    return ref_df, baseline_metrics, model_version
+        _baseline_cache.clear()
+        _baseline_cache[cache_key] = (ref_df, baseline_metrics, model_version)
+        return ref_df, baseline_metrics, model_version
 
 
 class CustomerFeatures(BaseModel):
@@ -422,7 +431,11 @@ def run_full_monitoring(
 
 
 @app.get("/monitor/history")
-def monitor_history(limit: int = Query(default=10, ge=1, le=200)):
+def monitor_history(
+    limit: int = Query(default=10, ge=1, le=200),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    _verify_monitor_api_key(x_api_key)
     items = get_monitoring_history(limit=limit, db_path=_history_db_path())
     return {
         "count": len(items),

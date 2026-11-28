@@ -301,7 +301,9 @@ def test_fastapi_endpoints_auth_and_negative_cases(isolated_env, monkeypatch):
     assert "run_id" in body
     assert body["alerts"]["status"] in ("OK", "WARNING", "CRITICAL")
 
-    hist_resp = client.get("/monitor/history?limit=3")
+    hist_resp = client.get(
+        "/monitor/history?limit=3", headers={"X-API-Key": "secret-key"}
+    )
     assert hist_resp.status_code == 200
     assert hist_resp.json()["count"] >= 1
 
@@ -684,3 +686,21 @@ def test_emit_alert_notifications_non_2xx_response(monkeypatch):
     assert res["webhook_sent"] is False
     assert res["status_code"] == 502
     assert res["webhook_error"] == "HTTP 502"
+
+
+def test_monitor_history_requires_key_when_configured(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+
+    monkeypatch.setenv("MODELWATCH_HISTORY_DB", str(tmp_path / "history.db"))
+    monkeypatch.setenv("MODELWATCH_API_KEY", "test-key")
+    client = TestClient(app)
+    assert client.get("/monitor/history").status_code == 401
+    invalid = client.get("/monitor/history", headers={"X-API-Key": "invalid"})
+    assert invalid.status_code == 401
+    authorized = client.get("/monitor/history", headers={"X-API-Key": "test-key"})
+    assert authorized.status_code == 200
+    monkeypatch.delenv("MODELWATCH_API_KEY")
+    monkeypatch.setenv("MODELWATCH_ENV", "production")
+    assert client.get("/monitor/history").status_code == 503
